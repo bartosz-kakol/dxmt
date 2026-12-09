@@ -1681,6 +1681,25 @@ struct macdrv_functions_t {
   void (*on_main_thread)(dispatch_block_t b);
 };
 
+/*
+ * Upstream Wine exports none of the functions above. Its top-level Cocoa
+ * windows still know their HWND, and their content view can create a metal
+ * view by itself, so these are reachable through Objective-C messages.
+ * Must be called on the main thread.
+ */
+static NSView *
+find_wine_content_view(void *hwnd) {
+  SEL sel_hwnd = NSSelectorFromString(@"hwnd");
+  for (NSWindow *window in [NSApp windows]) {
+    if (![window respondsToSelector:sel_hwnd])
+      continue;
+    if (((void *(*)(id, SEL))objc_msgSend)(window, sel_hwnd) != hwnd)
+      continue;
+    return [window contentView];
+  }
+  return nil;
+}
+
 static NTSTATUS
 _CreateMetalViewFromHWND(void *obj) {
   struct unixcall_create_metal_view_from_hwnd *params = obj;
@@ -1713,6 +1732,18 @@ _CreateMetalViewFromHWND(void *obj) {
       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
     }
     pfn_release_win_data(win_data);
+  } else {
+    execute_on_main(^{
+      NSView *content_view = find_wine_content_view((void *)(uintptr_t)params->hwnd);
+      SEL sel_new_metal_view = NSSelectorFromString(@"newMetalViewWithDevice:");
+      if (![content_view respondsToSelector:sel_new_metal_view])
+        return;
+      NSView *view = [content_view performSelector:sel_new_metal_view withObject:(id<MTLDevice>)params->device];
+      params->ret_view = (obj_handle_t)view;
+      if (view) {
+        params->ret_layer = (obj_handle_t)view.layer;
+      }
+    });
   }
 
   return STATUS_SUCCESS;
@@ -1731,8 +1762,16 @@ _ReleaseMetalView(void *obj) {
     pfn_macdrv_view_release_metal_view = dlsym(RTLD_DEFAULT, "macdrv_view_release_metal_view");
   }
 
-  if (pfn_macdrv_view_release_metal_view)
+  if (pfn_macdrv_view_release_metal_view) {
     pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+  } else {
+    // the view was created by the fallback path of `_CreateMetalViewFromHWND`
+    execute_on_main(^{
+      NSView *view = (NSView *)params->handle;
+      [view removeFromSuperview];
+      [view release];
+    });
+  }
 
   return STATUS_SUCCESS;
 }

@@ -321,8 +321,41 @@ public:
   MTL_DXGI_FORMAT_DESC SrcFormat;
   MTL_DXGI_FORMAT_DESC DstFormat;
 
+  /**
+  The plane of a planar YUV texture to copy, which origins, size and formats refer to.
+   */
+  uint32_t Plane = 0;
+  /**
+  Rows preceding the plane in a staging resource.
+   */
+  uint32_t SrcPlaneRow = 0;
+  uint32_t DstPlaneRow = 0;
+  MTL_DXGI_CHROMA_PLANE_DESC Chroma{};
+
   bool DimensionIncompatible;
   bool Invalid = true;
+
+  /**
+  Get the command that copies the chroma plane, from a command on planar YUV textures (that copies the luma plane).
+   */
+  TextureCopyCommand
+  ChromaPlane() const {
+    TextureCopyCommand cmd = *this;
+    cmd.Plane = 1;
+    cmd.SrcPlaneRow = Src.Height;
+    cmd.DstPlaneRow = Dst.Height;
+    cmd.SrcOrigin.x >>= Chroma.WidthShift;
+    cmd.SrcOrigin.y >>= Chroma.HeightShift;
+    cmd.SrcSize.width >>= Chroma.WidthShift;
+    cmd.SrcSize.height >>= Chroma.HeightShift;
+    cmd.DstOrigin.x >>= Chroma.WidthShift;
+    cmd.DstOrigin.y >>= Chroma.HeightShift;
+    cmd.SrcFormat.PixelFormat = Chroma.PixelFormat;
+    cmd.SrcFormat.BytesPerTexel = Chroma.BytesPerTexel;
+    cmd.DstFormat.PixelFormat = Chroma.PixelFormat;
+    cmd.DstFormat.BytesPerTexel = Chroma.BytesPerTexel;
+    return cmd;
+  }
 
   TextureCopyCommand(
       BlitObject &Dst_, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, BlitObject &Src_, UINT SrcSubresource,
@@ -478,6 +511,20 @@ public:
     DstOrigin = {DstX, DstY, DstZ};
     SrcOrigin = {SrcBox.left, SrcBox.top, SrcBox.front};
     SrcSize = {SrcBox.right - SrcBox.left, SrcBox.bottom - SrcBox.top, SrcBox.back - SrcBox.front};
+
+    if ((SrcFormat.Flag | DstFormat.Flag) & MTL_DXGI_FORMAT_YUV_PLANER) {
+      // Discard, if it is not a copy between planar textures of the same format
+      if (Src.Format != Dst.Format)
+        return;
+      MTLQueryDXGIChromaPlane(Src.Format, Chroma);
+      // Discard, if the copied region doesn't consist of whole chroma texels
+      auto mask_x = (1u << Chroma.WidthShift) - 1;
+      auto mask_y = (1u << Chroma.HeightShift) - 1;
+      if ((SrcOrigin.x | DstOrigin.x | SrcSize.width) & mask_x)
+        return;
+      if ((SrcOrigin.y | DstOrigin.y | SrcSize.height) & mask_y)
+        return;
+    }
 
     Invalid = false;
   }
@@ -3912,6 +3959,8 @@ public:
         return CopyTextureToCompressed(std::move(cmd));
       }
     }
+    if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_YUV_PLANER)
+      CopyTextureBitcast(cmd.ChromaPlane());
     return CopyTextureBitcast(std::move(cmd));
   }
 
@@ -3933,10 +3982,10 @@ public:
           for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
             for (unsigned offset_y = 0; offset_y < cmd.SrcSize.height; offset_y++) {
               auto src_offset = (cmd.SrcOrigin.z + offset_z) * src_->bytesPerImage +
-                                (cmd.SrcOrigin.y + offset_y) * src_->bytesPerRow +
+                                (cmd.SrcPlaneRow + cmd.SrcOrigin.y + offset_y) * src_->bytesPerRow +
                                 cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
               auto dst_offset = (cmd.DstOrigin.z + offset_z) * dst_->bytesPerImage +
-                                (cmd.DstOrigin.y + offset_y) * dst_->bytesPerRow +
+                                (cmd.DstPlaneRow + cmd.DstOrigin.y + offset_y) * dst_->bytesPerRow +
                                 cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
               auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
               cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -3949,7 +3998,7 @@ public:
           }
         });
         promote_flush = true;
-      } else if (auto src = GetTexture(cmd.pSrc)) {
+      } else if (auto src = GetTexture(cmd.pSrc, cmd.Plane)) {
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true);
           UseCopyDestination(staging_dst);
@@ -3969,7 +4018,8 @@ public:
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
-          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
+          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage +
+                        (cmd.DstPlaneRow + cmd.DstOrigin.y) * dst_->bytesPerRow +
                         cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
@@ -3987,7 +4037,7 @@ public:
       } else {
         UNREACHABLE
       }
-    } else if (auto dst = GetTexture(cmd.pDst)) {
+    } else if (auto dst = GetTexture(cmd.pDst, cmd.Plane)) {
       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
         if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true);
@@ -4013,7 +4063,8 @@ public:
             offset = cmd.SrcOrigin.z * src_->bytesPerImage + (cmd.SrcOrigin.y >> 2) * src_->bytesPerRow +
                      (cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
           } else {
-            offset = cmd.SrcOrigin.z * src_->bytesPerImage + cmd.SrcOrigin.y * src_->bytesPerRow +
+            offset = cmd.SrcOrigin.z * src_->bytesPerImage +
+                     (cmd.SrcPlaneRow + cmd.SrcOrigin.y) * src_->bytesPerRow +
                      cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
@@ -4028,7 +4079,7 @@ public:
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
         });
-      } else if (auto src = GetTexture(cmd.pSrc)) {
+      } else if (auto src = GetTexture(cmd.pSrc, cmd.Plane)) {
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {

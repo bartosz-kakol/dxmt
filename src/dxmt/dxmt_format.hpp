@@ -46,6 +46,7 @@ enum MTL_DXGI_FORMAT_FLAG {
   MTL_DXGI_FORMAT_STENCIL_PLANER = 32,
   MTL_DXGI_FORMAT_EMULATED_D24 = 256,
   MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL = 512,
+  MTL_DXGI_FORMAT_YUV_PLANER = 1024,
 };
 
 struct MTL_DXGI_FORMAT_DESC {
@@ -60,6 +61,25 @@ struct MTL_DXGI_FORMAT_DESC {
 };
 
 int32_t MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description);
+
+/**
+ * The chroma plane of a format flagged with `MTL_DXGI_FORMAT_YUV_PLANER`.
+ * `MTL_DXGI_FORMAT_DESC` of such format describes the luma plane.
+ */
+struct MTL_DXGI_CHROMA_PLANE_DESC {
+  WMTPixelFormat PixelFormat;
+  uint32_t BytesPerTexel;
+  /**
+  log2 of horizontal subsampling
+   */
+  uint32_t WidthShift;
+  /**
+  log2 of vertical subsampling
+   */
+  uint32_t HeightShift;
+};
+
+int32_t MTLQueryDXGIChromaPlane(uint32_t format, MTL_DXGI_CHROMA_PLANE_DESC &description);
 
 uint32_t MTLGetTexelSize(WMTPixelFormat format);
 

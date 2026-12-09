@@ -139,6 +139,10 @@ struct D3D11ResourceCommon : ID3D11Resource {
 
   Rc<Buffer> buffer_{};
   Rc<Texture> texture_{};
+  /**
+  the chroma plane of a planar YUV texture, while `texture_` is its luma plane
+   */
+  Rc<Texture> chroma_{};
   uint32_t bind_flags_{};
   Rc<KeyedMutex> keyed_mutex_{};
 
@@ -147,6 +151,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   }
   const Rc<Texture> &texture() const {
     return texture_;
+  }
+  const Rc<Texture> &chroma() const {
+    return chroma_;
   }
   uint32_t bindFlags() const {
     return bind_flags_;
@@ -185,6 +192,11 @@ GetStagingResource(ID3D11Resource *pResource, UINT Subresource) {
 inline Rc<Texture>
 GetTexture(ID3D11Resource *pResource) {
   return static_cast<D3D11ResourceCommon *>(pResource)->texture();
+}
+inline Rc<Texture>
+GetTexture(ID3D11Resource *pResource, UINT Plane) {
+  auto resource = static_cast<D3D11ResourceCommon *>(pResource);
+  return Plane ? resource->chroma() : resource->texture();
 }
 
 template <typename tag, typename... Base>
@@ -612,6 +624,17 @@ HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
                                    const TEXTURE_DESC *pDesc,
                                    TEXTURE_DESC *pOutDesc,
                                    WMTTextureInfo *pMtlDescOut);
+
+/**
+ * Get the description of chroma plane's texture, from the description of a planar YUV texture (the luma plane)
+ */
+void GetChromaPlaneTextureInfo(DXGI_FORMAT Format, const WMTTextureInfo &Info, WMTTextureInfo &ChromaInfoOut);
+
+/**
+ * Get the plane that a view on a planar YUV texture refers to
+ * \return false if the texture can not be viewed in given format
+ */
+bool GetPlaneOfViewFormat(DXGI_FORMAT Format, DXGI_FORMAT ViewFormat, uint32_t &PlaneOut);
 
 template <typename VIEW_DESC>
 HRESULT InitializeAndNormalizeViewDescriptor(

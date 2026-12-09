@@ -479,6 +479,18 @@ public:
 
     UINT outFormatSupport = 0;
 
+    if (metal_format.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+      // only available as 2d texture, which is used through views of its planes
+      outFormatSupport = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
+                         D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
+                         D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE |
+                         D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+      if (pFormatSupport) {
+        *pFormatSupport = outFormatSupport;
+      }
+      return S_OK;
+    }
+
     if (metal_format.PixelFormat) {
       // All graphics and compute kernels can read or sample a texture with any pixel format.
       outFormatSupport |= D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
@@ -817,6 +829,12 @@ public:
     if (FAILED(MTLQueryDXGIFormat(GetMTLDevice(), Format, desc)) ||
         desc.PixelFormat == WMTPixelFormatInvalid) {
       return E_INVALIDARG;
+    }
+
+    if (desc.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+      if (SampleCount == 1)
+        *pNumQualityLevels = 1;
+      return S_OK;
     }
 
     // MSDN:

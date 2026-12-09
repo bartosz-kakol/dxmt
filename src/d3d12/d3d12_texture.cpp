@@ -29,6 +29,8 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   HRESULT hr = MTLQueryDXGIFormat(Device, Desc.Format, Format);
   if (FAILED(hr))
     return hr;
+  if (Format.Flag & MTL_DXGI_FORMAT_YUV_PLANER)
+    return E_FAIL; // not supported yet
 
   InfoOut.pixel_format = Format.PixelFormat;
 

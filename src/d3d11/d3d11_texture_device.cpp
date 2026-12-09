@@ -45,9 +45,9 @@ private:
   public:
     TextureSRV(const TextureViewDescriptor &descriptor,
                const tag_shader_resource_view<>::DESC1 *pDesc,
-               DeviceTexture *pResource, MTLD3D11Device *pDevice)
+               DeviceTexture *pResource, Texture *pTexture, MTLD3D11Device *pDevice)
         : SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
+      this->texture_ = pTexture;
       this->view_id_ = this->texture_->createView(descriptor);
       this->subset_ = ResourceSubsetState(
         &descriptor,
@@ -64,9 +64,9 @@ private:
   public:
     TextureUAV(const TextureViewDescriptor &descriptor,
                const tag_unordered_access_view<>::DESC1 *pDesc,
-               DeviceTexture *pResource, MTLD3D11Device *pDevice)
+               DeviceTexture *pResource, Texture *pTexture, MTLD3D11Device *pDevice)
         : UAVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
+      this->texture_ = pTexture;
       this->view_id_ = this->texture_->createView(descriptor);
       this->subset_ = ResourceSubsetState(
         &descriptor,
@@ -82,10 +82,11 @@ private:
   public:
     TextureRTV(
         const TextureViewDescriptor &descriptor, WMTPixelFormat view_format, const tag_render_target_view<>::DESC1 *pDesc,
-        DeviceTexture *pResource, MTLD3D11Device *pDevice, const MTL_RENDER_PASS_ATTACHMENT_DESC &mtl_rtv_desc
+        DeviceTexture *pResource, Texture *pTexture, MTLD3D11Device *pDevice,
+        const MTL_RENDER_PASS_ATTACHMENT_DESC &mtl_rtv_desc
     ) :
         RTVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
+      this->texture_ = pTexture;
       this->view_id_ = this->texture_->createView(descriptor);
       this->format_ = view_format;
       this->pass_desc_ = mtl_rtv_desc;
@@ -120,6 +121,21 @@ private:
       );
     }
   };
+
+  /**
+   * Get the texture which a view of given format is created on.
+   * It is one of the planes for a planar YUV texture.
+   * \return nullptr if no view can be created in such format
+   */
+  Texture *
+  GetViewedTexture(DXGI_FORMAT ViewFormat) {
+    if (!this->chroma_)
+      return this->texture_.ptr();
+    uint32_t plane;
+    if (!GetPlaneOfViewFormat(this->desc.Format, ViewFormat, plane))
+      return nullptr;
+    return plane ? this->chroma_.ptr() : this->texture_.ptr();
+  }
 
 public:
   DeviceTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice) :
@@ -183,9 +199,13 @@ public:
     } else {
       arraySize = this->desc.ArraySize;
     }
+    auto texture = GetViewedTexture(finalDesc.Format);
+    if (!texture) {
+      return E_INVALIDARG;
+    }
     MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
     if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc,
+            this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc,
             attachment_desc, descriptor
         ))) {
       return E_FAIL;
@@ -193,7 +213,8 @@ public:
     if (!ppView) {
       return S_FALSE;
     }
-    *ppView = ref(new TextureRTV(descriptor, descriptor.format, &finalDesc, this, this->m_parent, attachment_desc));
+    *ppView =
+        ref(new TextureRTV(descriptor, descriptor.format, &finalDesc, this, texture, this->m_parent, attachment_desc));
     return S_OK;
   };
 
@@ -242,8 +263,13 @@ public:
     } else {
       arraySize = this->desc.ArraySize;
     }
+    auto texture = GetViewedTexture(finalDesc.Format);
+    if (!texture) {
+      ERR("DeviceTexture: Failed to create SRV of format ", finalDesc.Format, " on planar texture");
+      return E_INVALIDARG;
+    }
     if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
+            this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, descriptor
         ))) {
       ERR("DeviceTexture: Failed to create texture SRV");
       return E_FAIL;
@@ -251,7 +277,7 @@ public:
     if (!ppView) {
       return S_FALSE;
     }
-    *ppView = ref(new TextureSRV(descriptor, &finalDesc, this, this->m_parent));
+    *ppView = ref(new TextureSRV(descriptor, &finalDesc, this, texture, this->m_parent));
     return S_OK;
   };
 
@@ -271,8 +297,12 @@ public:
     } else {
       arraySize = this->desc.ArraySize;
     }
+    auto texture = GetViewedTexture(finalDesc.Format);
+    if (!texture) {
+      return E_INVALIDARG;
+    }
     if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
+            this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, descriptor
         ))) {
       ERR("DeviceTexture: Failed to create texture UAV");
       return E_FAIL;
@@ -280,7 +310,7 @@ public:
     if (!ppView) {
       return S_FALSE;
     }
-    *ppView = ref(new TextureUAV(descriptor, &finalDesc, this, this->m_parent));
+    *ppView = ref(new TextureUAV(descriptor, &finalDesc, this, texture, this->m_parent));
     return S_OK;
   };
 
@@ -371,6 +401,13 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   MTL_DXGI_FORMAT_DESC format_desc;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
 
+  Rc<Texture> chroma;
+  if (format_desc.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+    WMTTextureInfo chroma_info;
+    GetChromaPlaneTextureInfo(finalDesc.Format, info, chroma_info);
+    chroma = new Texture(chroma_info, pDevice->GetMTLDevice());
+  }
+
   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
 
   auto initialize = [&](Rc<TextureAllocation> &&allocation) {
@@ -390,12 +427,34 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     }
   };
 
+  auto initialize_chroma = [&](Rc<TextureAllocation> &&allocation) {
+    chroma->rename(std::move(allocation));
+    if (!pInitialData) {
+      for (auto sub : EnumerateSubresources(finalDesc)) {
+        initializer.initWithZero(chroma.ptr(), chroma->current(), sub.ArraySlice, sub.MipLevel);
+      }
+    } else {
+      for (auto sub : EnumerateSubresources(finalDesc)) {
+        auto &data = pInitialData[sub.SubresourceId];
+        // the chroma plane follows the luma plane
+        initializer.initWithData(
+            chroma.ptr(), chroma->current(), sub.ArraySlice, sub.MipLevel,
+            ptr_add(data.pSysMem, data.SysMemPitch * info.height), data.SysMemPitch, data.SysMemSlicePitch, 0
+        );
+      }
+    }
+  };
+
   auto shared_flag =
       D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
   if (finalDesc.MiscFlags & shared_flag) {
     if (!(pDevice->GetLocalD3DKMT() & 0xc0000000)) {
       ERR("DeviceTexture: Invalid device handle");
       return E_FAIL;
+    }
+    if (chroma) {
+      ERR("DeviceTexture: shared texture of planar format ", finalDesc.Format, " is not supported");
+      return E_INVALIDARG;
     }
     // use a dedicated path for now, because there are other works for private storage mode
 
@@ -472,8 +531,11 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));
   } else {
     initialize(texture->allocate(flags));
-    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
-        ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
+    if (chroma)
+      initialize_chroma(chroma->allocate(flags));
+    auto device_texture = new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice);
+    device_texture->chroma_ = std::move(chroma);
+    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(ref(device_texture));
   }
   return S_OK;
 }

@@ -258,7 +258,7 @@ public:
       }
       MTL_DXGI_FORMAT_DESC format_desc;
       HRESULT hr = MTLQueryDXGIFormat(metal, out->Format, format_desc);
-      if (FAILED(hr))
+      if (FAILED(hr) || (format_desc.Flag & MTL_DXGI_FORMAT_YUV_PLANER))
         return E_FAIL;
 
       out->PlaneCount = format_desc.PlanarCount;

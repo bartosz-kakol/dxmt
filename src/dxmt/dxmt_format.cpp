@@ -1042,10 +1042,16 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.BytesPerTexel = 2;
     break;
   }
+  case DXGI_FORMAT_NV12: {
+    // the luma plane. chroma plane is a separate texture, see `MTLQueryDXGIChromaPlane()`
+    description.PixelFormat = WMTPixelFormatR8Unorm;
+    description.Flag = MTL_DXGI_FORMAT_YUV_PLANER;
+    description.BytesPerTexel = 1;
+    break;
+  }
   case DXGI_FORMAT_AYUV:
   case DXGI_FORMAT_Y410:
   case DXGI_FORMAT_Y416:
-  case DXGI_FORMAT_NV12:
   case DXGI_FORMAT_P010:
   case DXGI_FORMAT_P016:
   case DXGI_FORMAT_420_OPAQUE:
@@ -1062,6 +1068,24 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
   case DXGI_FORMAT_V408:
   case DXGI_FORMAT_FORCE_UINT:
   case DXGI_FORMAT_UNKNOWN:
+  default:
+    return E_FAIL;
+  }
+
+  return S_OK;
+}
+
+int32_t
+MTLQueryDXGIChromaPlane(uint32_t format, MTL_DXGI_CHROMA_PLANE_DESC &description) {
+  switch (format) {
+  case DXGI_FORMAT_NV12: {
+    // interleaved U and V at half resolution
+    description.PixelFormat = WMTPixelFormatRG8Unorm;
+    description.BytesPerTexel = 2;
+    description.WidthShift = 1;
+    description.HeightShift = 1;
+    break;
+  }
   default:
     return E_FAIL;
   }

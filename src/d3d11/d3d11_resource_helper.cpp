@@ -318,6 +318,24 @@ CreateMTLTextureDescriptorInternal(
   if ((MiscFlags & shared_flag) == shared_flag) // check mutually exclusive flags
     return E_INVALIDARG;
 
+  if (metal_format.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+    MTL_DXGI_CHROMA_PLANE_DESC chroma;
+    MTLQueryDXGIChromaPlane(Format, chroma);
+    // video textures are 2d textures with a single mipmap level and a size that the chroma plane can be derived from
+    if (Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || MipLevels != 1 || SampleCount != 1)
+      return E_INVALIDARG;
+    if ((Width & ((1u << chroma.WidthShift) - 1)) || (Height & ((1u << chroma.HeightShift) - 1)))
+      return E_INVALIDARG;
+    if (MiscFlags & (D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS))
+      return E_INVALIDARG;
+    if (BindFlags & D3D11_BIND_DEPTH_STENCIL)
+      return E_INVALIDARG;
+    if (Usage == D3D11_USAGE_DYNAMIC) {
+      ERR("CreateMTLTextureDescriptorInternal: dynamic texture of planar format ", Format, " is not supported");
+      return E_INVALIDARG;
+    }
+  }
+
   if (BindFlags & D3D11_BIND_DEPTH_STENCIL) {
     switch (Format) {
     case DXGI_FORMAT_R32_TYPELESS:
@@ -516,6 +534,39 @@ HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
   return hr;
 }
 
+void
+GetChromaPlaneTextureInfo(DXGI_FORMAT Format, const WMTTextureInfo &Info, WMTTextureInfo &ChromaInfoOut) {
+  MTL_DXGI_CHROMA_PLANE_DESC chroma;
+  MTLQueryDXGIChromaPlane(Format, chroma);
+  ChromaInfoOut = Info;
+  ChromaInfoOut.pixel_format = chroma.PixelFormat;
+  ChromaInfoOut.width = Info.width >> chroma.WidthShift;
+  ChromaInfoOut.height = Info.height >> chroma.HeightShift;
+}
+
+bool
+GetPlaneOfViewFormat(DXGI_FORMAT Format, DXGI_FORMAT ViewFormat, uint32_t &PlaneOut) {
+  switch (Format) {
+  case DXGI_FORMAT_NV12:
+    switch (ViewFormat) {
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+      PlaneOut = 0;
+      return true;
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+      PlaneOut = 1;
+      return true;
+    default:
+      break;
+    }
+    break;
+  default:
+    break;
+  }
+  return false;
+}
+
 template <>
 void GetMipmapSize(const D3D11_TEXTURE1D_DESC *pDesc, uint32_t level,
                    uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
@@ -630,6 +681,12 @@ GetLinearTextureLayout(
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
+  if (metal_format.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+    // the chroma plane follows the luma plane, and its rows take as many bytes as the rows of luma plane
+    MTL_DXGI_CHROMA_PLANE_DESC chroma;
+    MTLQueryDXGIChromaPlane(Desc.Format, chroma);
+    h += h >> chroma.HeightShift;
+  }
   BytesPerRow = aligned_bytes_per_row;
   BytesPerImage = aligned_bytes_per_row * h;
   BytesPerSlice = aligned_bytes_per_row * h;

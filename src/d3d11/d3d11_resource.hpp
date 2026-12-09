@@ -520,6 +520,15 @@ inline void MakeUniqueSharedName(char (&out)[54]) {
                   static_cast<unsigned long long>(r2));
 }
 
+/**
+ * Get the name that the chroma plane of a shared planar YUV texture is registered with,
+ * from the unique name of that texture (which its luma plane is registered with).
+ */
+inline void GetSharedChromaPlaneName(const char (&name)[54], char (&out)[54]) {
+    std::memcpy(out, name, 54);
+    std::memcpy(out + 5, "chroma", 6); // in place of `shared`
+}
+
 HRESULT
 CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,

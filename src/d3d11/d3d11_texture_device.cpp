@@ -452,10 +452,6 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       ERR("DeviceTexture: Invalid device handle");
       return E_FAIL;
     }
-    if (chroma) {
-      ERR("DeviceTexture: shared texture of planar format ", finalDesc.Format, " is not supported");
-      return E_INVALIDARG;
-    }
     // use a dedicated path for now, because there are other works for private storage mode
 
     Flags<TextureAllocationFlag> flags;
@@ -480,6 +476,18 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     }
     runtimeData.dimension = tag::dimension;
     memcpy(&runtimeData.desc, pDesc, sizeof(typename tag::DESC1));
+
+    Rc<TextureAllocation> chroma_allocation;
+    if (chroma) {
+      chroma_allocation = chroma->allocate(flags);
+      char chroma_mach_port_name[54];
+      GetSharedChromaPlaneName(runtimeData.mach_port_name, chroma_mach_port_name);
+      if (!chroma_allocation->machPort ||
+          !WMTBootstrapRegister(chroma_mach_port_name, chroma_allocation->machPort)) {
+        ERR("DeviceTexture: Failed to register mach port for chroma plane of shared texture");
+        return E_FAIL;
+      }
+    }
 
     Rc<KeyedMutex> keyed_mutex = {};
     if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
@@ -510,11 +518,14 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     }
 
     initialize(std::move(allocation));
+    if (chroma)
+      initialize_chroma(std::move(chroma_allocation));
     initializer.wait(initializer.flushToWait());
-    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
-        ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
-                                   create.hGlobalShare, std::move(keyed_mutex), pDevice))
+    auto device_texture = new DeviceTexture<tag>(
+        &finalDesc, std::move(texture), create.hResource, create.hGlobalShare, std::move(keyed_mutex), pDevice
     );
+    device_texture->chroma_ = std::move(chroma);
+    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(ref(device_texture));
     return S_OK;
   }
 
@@ -570,8 +581,8 @@ CreateDeviceTexture3D(MTLD3D11Device *pDevice,
 template <typename tag>
 HRESULT
 ImportSharedTextureInternal(
-    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort, 
-    D3DKMT_HANDLE hSharedKeyedMutex, REFIID riid, void **ppTexture
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort,
+    const char (&MachPortName)[54], D3DKMT_HANDLE hSharedKeyedMutex, REFIID riid, void **ppTexture
 ) {
   WMTTextureInfo info;
   typename tag::DESC1 finalDesc;
@@ -584,11 +595,32 @@ ImportSharedTextureInternal(
     return E_FAIL;
   texture->rename(std::move(allocation));
 
+  Rc<Texture> chroma;
+  MTL_DXGI_FORMAT_DESC format_desc;
+  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+  if (format_desc.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+    char chroma_mach_port_name[54];
+    GetSharedChromaPlaneName(MachPortName, chroma_mach_port_name);
+    mach_port_t chroma_mach_port;
+    if (!WMTBootstrapLookUp(chroma_mach_port_name, &chroma_mach_port)) {
+      ERR("ImportSharedTexture: Failed to look up mach port for chroma plane");
+      return E_INVALIDARG;
+    }
+    WMTTextureInfo chroma_info;
+    GetChromaPlaneTextureInfo(finalDesc.Format, info, chroma_info);
+    chroma = new Texture(chroma_info, pDevice->GetMTLDevice());
+    auto chroma_allocation = chroma->import(chroma_mach_port);
+    if (!chroma_allocation)
+      return E_FAIL;
+    chroma->rename(std::move(chroma_allocation));
+  }
+
   Rc<KeyedMutex> keyed_mutex;
   if (hSharedKeyedMutex & 0xc0000000)
     keyed_mutex = KeyedMutex::import(pDevice->GetMTLDevice(), hSharedKeyedMutex);
 
   Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice)));
+  device_texture->chroma_ = std::move(chroma);
   return device_texture->QueryInterface(riid, ppTexture);
 }
 
@@ -651,15 +683,18 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   {
   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
     return ImportSharedTextureInternal<tag_texture_1d>(
-        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mutex_handle, riid, ppTexture
+        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mach_port_name, runtimeData.mutex_handle, riid,
+        ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
     return ImportSharedTextureInternal<tag_texture_2d>(
-        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mutex_handle, riid, ppTexture
+        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mach_port_name, runtimeData.mutex_handle, riid,
+        ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
     return ImportSharedTextureInternal<tag_texture_3d>(
-        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mutex_handle, riid, ppTexture
+        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mach_port_name, runtimeData.mutex_handle, riid,
+        ppTexture
     );
   default:
     ERR("ImportSharedTexture: Unsupported resource dimension");
@@ -743,15 +778,18 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
   {
   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
     return ImportSharedTextureInternal<tag_texture_1d>(
-        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mutex_handle, riid, ppTexture
+        pDevice, &runtimeData.desc.desc1d, mach_port, runtimeData.mach_port_name, runtimeData.mutex_handle, riid,
+        ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
     return ImportSharedTextureInternal<tag_texture_2d>(
-        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mutex_handle, riid, ppTexture
+        pDevice, &runtimeData.desc.desc2d, mach_port, runtimeData.mach_port_name, runtimeData.mutex_handle, riid,
+        ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
     return ImportSharedTextureInternal<tag_texture_3d>(
-        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mutex_handle, riid, ppTexture
+        pDevice, &runtimeData.desc.desc3d, mach_port, runtimeData.mach_port_name, runtimeData.mutex_handle, riid,
+        ppTexture
     );
   default:
     ERR("ImportSharedTexture: Unsupported resource dimension");

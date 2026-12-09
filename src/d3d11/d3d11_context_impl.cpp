@@ -542,7 +542,31 @@ public:
 
   MTL_DXGI_FORMAT_DESC DstFormat;
 
+  /**
+  The plane of a planar YUV texture to update, which origin, size and format refer to.
+   */
+  uint32_t Plane = 0;
+  MTL_DXGI_CHROMA_PLANE_DESC Chroma{};
+
   bool Invalid = true;
+
+  /**
+  Get the command that updates the chroma plane, from a command on planar YUV texture (that updates the luma plane).
+   */
+  TextureUpdateCommand
+  ChromaPlane() const {
+    TextureUpdateCommand cmd = *this;
+    cmd.Plane = 1;
+    cmd.DstOrigin.x >>= Chroma.WidthShift;
+    cmd.DstOrigin.y >>= Chroma.HeightShift;
+    cmd.DstSize.width >>= Chroma.WidthShift;
+    cmd.DstSize.height >>= Chroma.HeightShift;
+    cmd.DstFormat.PixelFormat = Chroma.PixelFormat;
+    cmd.DstFormat.BytesPerTexel = Chroma.BytesPerTexel;
+    cmd.EffectiveBytesPerRow = cmd.DstSize.width * Chroma.BytesPerTexel;
+    cmd.EffectiveRows = cmd.DstSize.height;
+    return cmd;
+  }
 
   TextureUpdateCommand(BlitObject &Dst_, UINT DstSubresource, const D3D11_BOX *pDstBox) :
       pDst(Dst_.pResource),
@@ -638,6 +662,15 @@ public:
     } else {
       EffectiveBytesPerRow = DstSize.width * DstFormat.BytesPerTexel;
       EffectiveRows = DstSize.height;
+    }
+
+    if (DstFormat.Flag & MTL_DXGI_FORMAT_YUV_PLANER) {
+      MTLQueryDXGIChromaPlane(Dst.Format, Chroma);
+      // Discard, if the updated region doesn't consist of whole chroma texels
+      if ((DstOrigin.x | DstSize.width) & ((1u << Chroma.WidthShift) - 1))
+        return;
+      if ((DstOrigin.y | DstSize.height) & ((1u << Chroma.HeightShift) - 1))
+        return;
     }
 
     Invalid = false;
@@ -1307,7 +1340,14 @@ public:
       return;
     }
 
-    UpdateTexture(TextureUpdateCommand(Dst, DstSubresource, pDstBox), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
+    TextureUpdateCommand cmd(Dst, DstSubresource, pDstBox);
+    if (!cmd.Invalid && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_YUV_PLANER)) {
+      // the chroma plane follows the luma plane in source data
+      UpdateTexture(
+          cmd.ChromaPlane(), ptr_add(pSrcData, SrcRowPitch * cmd.EffectiveRows), SrcRowPitch, SrcDepthPitch, CopyFlags
+      );
+    }
+    UpdateTexture(std::move(cmd), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
   }
 
   void
@@ -4261,7 +4301,7 @@ public:
 
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto dst = GetTexture(cmd.pDst)) {
+    if (auto dst = GetTexture(cmd.pDst, cmd.Plane)) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {

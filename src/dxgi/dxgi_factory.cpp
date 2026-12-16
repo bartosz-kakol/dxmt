@@ -195,6 +195,7 @@ public:
       for (unsigned i = 0; i < adapter_count; i++) {
         if (!devices.object(i).hasUnifiedMemory())
           preferred_adapter = i;
+          break;
       }
       if (Adapter == 0)
         adjusted_adapter = preferred_adapter;

@@ -358,4 +358,4 @@ extern "C" HRESULT __stdcall CreateDXGIFactory(REFIID riid, void **factory) {
   return CreateDXGIFactory2(0, riid, factory);
 }
 
-} // namespace dxmt
+}
